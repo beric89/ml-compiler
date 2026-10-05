@@ -1,7 +1,51 @@
+"""Read-only analyses.
+
+- `is_last_use` answers whether a value is dead once an op has run, across
+  nested `scf` regions. Bufferization uses it to decide whether a write may
+  happen in place.
+- The debug reports print a use-def listing and block-local liveness sets for
+  each function's top-level blocks. They run only when
+  `MiddleEndPipelineConfig.run_analysis` is set, and no pass consumes their
+  output."""
 from typing import Any, Iterable
-from xdsl.dialects import func
+from xdsl.dialects import func, scf
 from xdsl.dialects.builtin import ModuleOp
 from xdsl.ir import Block, Operation, SSAValue
+
+# -----------------------------------------------------------------------------
+# Last-use query (region-aware)
+# -----------------------------------------------------------------------------
+def _count_uses(op: Operation, value: SSAValue) -> int:
+    """How many times `op`, or any op nested inside it, uses `value`."""
+    return sum(o is value for nested in op.walk() for o in nested.operands)
+
+
+def is_last_use(value: SSAValue, op: Operation) -> bool:
+    """True if `op` uses `value` exactly once and nothing can read `value`
+    after `op` has run.
+
+    Walks outwards from `op` to the block that defines `value`. `value` is
+    still needed if:
+    - `op` uses it a second time, directly or inside its own regions;
+    - an op later in any block on the way out uses it, directly or nested;
+    - the walk leaves an `scf.for` body, because the next iteration runs
+      `op` again and expects `value` unchanged.
+    """
+    if _count_uses(op, value) != 1:
+        return False
+    def_block = value.owner if isinstance(value.owner, Block) else value.owner.parent
+    node = op
+    while True:
+        later = node.next_op
+        while later is not None:
+            if _count_uses(later, value):
+                return False
+            later = later.next_op
+        if node.parent is def_block:
+            return True
+        node = node.parent_op()
+        if isinstance(node, scf.ForOp):
+            return False
 
 # -----------------------------------------------------------------------------
 # Analysis 1: Use-def report
@@ -24,9 +68,8 @@ def print_use_def(block: Block) -> None:
 # Analysis 2: Block-local liveness (straight-line)
 # -----------------------------------------------------------------------------
 def compute_liveness(block: Block):
-    """
-    Returns a list `live_after[i]`: dict of {id(ssa): ssa} live AFTER block.ops[i].
-    """
+    """Returns `live_after`, where `live_after[i]` maps id(value) -> value for
+    every SSA value live after `block.ops[i]`."""
     ops = list(block.ops)
     live_after: list[dict[int, SSAValue]] = [dict() for _ in ops]
 
@@ -87,9 +130,7 @@ def _iter_uses(val: SSAValue) -> Iterable[Any]:
     return uses
 
 def _use_owner_op(use: Any) -> Operation | None:
-    """
-    Try to get the user operation from a Use object.
-    """
+    """Returns the operation that owns `use`, or None."""
     for attr in ("operation", "op", "owner"):
         u = getattr(use, attr, None)
         if isinstance(u, Operation):
@@ -108,9 +149,8 @@ def _fmt_op(op: Operation) -> str:
     return f"{op.name}"
 
 def _val_key(v: SSAValue) -> int:
-    """
-    Use id() as a stable key even if SSAValue is not hashable in some builds.
-    """
+    """Returns id(v), a dictionary key that works whether or not SSAValue is
+    hashable."""
     return id(v)
 
 def _collect_operands(op: Operation) -> list[SSAValue]:

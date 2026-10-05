@@ -1,3 +1,11 @@
+"""The middle-end pass pipeline:
+lowering -> bufferization -> constant folding -> DCE.
+
+The order is fixed and load-bearing (docs/DESIGN.md Section 5); each pass is
+switched on or off by `MiddleEndPipelineConfig`. `apply_passes` rewrites the
+module in place and never calls `module.verify()`: verification is the
+caller's responsibility.
+"""
 import inspect
 from dataclasses import dataclass
 from xdsl.dialects import func
@@ -9,6 +17,7 @@ from xdsl.pattern_rewriter import (
 )
 
 from .analysis import analyze
+from .bufferization import apply_bufferization
 from .constant_folding import FoldArithInts
 from .dead_code_elimination import apply_dce
 from .hc_lowering import LowerHCPattern
@@ -17,26 +26,34 @@ from .hc_lowering import LowerHCPattern
 # -----------------------------
 @dataclass(frozen=True)
 class MiddleEndPipelineConfig:
+    """Pass switches. `debug_mode` prints the module after each pass;
+    `run_analysis` prints the analysis.py reports after the last pass."""
     run_analysis: bool = False
     debug_mode: bool = False
 
     apply_lowering: bool = True
+    apply_bufferization: bool = True
     apply_constant_folding: bool = True
     apply_dce: bool = True
 
 # -----------------------------
 # Pipeline
 # -----------------------------
-@dataclass
 class MiddleEndPipeline:
     def __init__(self, config: MiddleEndPipelineConfig):
         self.config = config
 
     def apply_passes(self, module: ModuleOp) -> None:
+        """Runs the enabled passes on `module`, in place."""
         if self.config.apply_lowering:
             # Apply lowering
             _apply_pass(module, LowerHCPattern)
-            self._print_module(module, "=== AFTER LOWERING  (arith.*) ===")
+            self._print_module(module, "=== AFTER LOWERING (arith.*) ===")
+
+        if self.config.apply_bufferization:
+            # Bufferize any function using tensors (a no-op on scalar/vector-only ones)
+            apply_bufferization(module)
+            self._print_module(module, "=== AFTER BUFFERIZATION (memref.*) ===")
 
         if self.config.apply_constant_folding:
             # Apply constant folding
@@ -59,6 +76,7 @@ class MiddleEndPipeline:
 
 
 def _apply_pass(module: ModuleOp, pattern: RewritePattern) -> None:
+    """Applies `pattern` greedily to the body of every func.func in `module`."""
     applier = GreedyRewritePatternApplier([pattern()])
 
     # Some xdsl builds have extra kwargs; enable recursion if available.

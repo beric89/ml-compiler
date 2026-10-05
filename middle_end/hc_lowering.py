@@ -1,4 +1,18 @@
-from xdsl.dialects import arith, builtin, scf
+"""Lowers hc ops to arith/scf/vector/tensor, with value semantics.
+
+- Scalar and vector ops become one arith op each; `hc.mul_vec` first
+  broadcasts its scalar with `vector.broadcast`.
+- `hc.pow` becomes an `scf.for` multiply loop.
+- `hc.max`/`hc.min` become `arith.cmpi` + `scf.if`.
+- Tensor ops become `scf.for` nests over `tensor.extract`/`tensor.insert`
+  (docs/DESIGN.md Section 3).
+
+`LowerHCPattern` returns without rewriting for any op whose name is not in its
+dispatch tuple, and also for a listed name that has no branch. A missing
+lowering therefore leaves the hc op in the IR; `tests/test_lowering.py`
+asserts that none survive.
+"""
+from xdsl.dialects import arith, builtin, scf, tensor, vector
 from xdsl.ir import Block, Operation, Region
 from xdsl.pattern_rewriter import (
     RewritePattern,
@@ -7,6 +21,202 @@ from xdsl.pattern_rewriter import (
 
 def _const_i32(value: int) -> arith.ConstantOp:
     return arith.ConstantOp.from_int_and_width(value, 32)
+
+
+# -----------------------------------------------------------------------------
+#  Vector lowering helpers
+# -----------------------------------------------------------------------------
+def _as_int(x) -> int:
+    """Convert xDSL int-like objects (IntAttr, nested attrs) to a python int."""
+    if isinstance(x, int):
+        return x
+    if hasattr(x, "data"):
+        return int(x.data)
+    if hasattr(x, "value") and hasattr(x.value, "data"):
+        return int(x.value.data)
+    return int(x)
+
+
+def _vec_num_elements(vec_type: builtin.VectorType) -> int:
+    """Total number of elements in a vector type (product of its shape dims)."""
+    shape = getattr(vec_type, "shape", None)
+    if shape is None:
+        raise RuntimeError(f"Vector type has no 'shape' attribute: {vec_type}")
+    n = 1
+    for d in shape:
+        n *= _as_int(d)
+    return n
+
+
+def _const_zero_like(like_type) -> arith.ConstantOp:
+    """Returns a constant 0: a dense vector of `like_type` for a vector type,
+    otherwise an i32."""
+    if isinstance(like_type, builtin.VectorType):
+        count = _vec_num_elements(like_type)
+        dense = builtin.DenseIntOrFPElementsAttr.from_list(like_type, [0] * count)
+        return arith.ConstantOp(dense)
+    # scalar integer fallback
+    return _const_i32(0)
+
+
+# -----------------------------------------------------------------------------
+#  Matmul lowering helper
+# -----------------------------------------------------------------------------
+def _build_matmul_nest(lhs, rhs, res_type: builtin.TensorType):
+    """Builds the loop nest computing `lhs @ rhs` into a zero-initialized
+    tensor of `res_type`, and returns (new_ops, result_value).
+
+    The i and j loops (and the outer batch loop, for rank 3) carry the result
+    tensor in iter_args. The innermost k loop carries a scalar accumulator.
+    For rank 3, the batch induction variable is prepended to every
+    extract/insert index.
+    """
+    res_dims = [_as_int(d) for d in res_type.shape]
+    batched = len(res_dims) == 3
+    batch_dim, m, n = (res_dims if batched else (None, *res_dims))
+    k_dim = _as_int(list(lhs.type.shape)[-1])
+    elem_ty = res_type.element_type
+    idx_ty = builtin.IndexType()
+
+    total = 1
+    for d in res_dims:
+        total *= d
+
+    # loop-control constants must be index
+    c0, c1, c_m, c_n, c_k = (
+        arith.ConstantOp.from_int_and_width(v, idx_ty) for v in (0, 1, m, n, k_dim)
+    )
+    # zero-initialised result tensor (full res_type, batch dim included)
+    zero_res = arith.ConstantOp(
+        builtin.DenseIntOrFPElementsAttr.from_list(res_type, [0] * total)
+    )
+    setup_ops = [c0, c1, c_m, c_n, c_k, zero_res]
+
+    # The batch loop, when present, is the outermost level: it carries the
+    # full result tensor through iter_args exactly like the i loop does below,
+    # and its induction variable is prepended to every extract/insert index.
+    prefix = []
+    i_init = zero_res.result
+    batch_body = None
+    if batched:
+        c_bdim = arith.ConstantOp.from_int_and_width(batch_dim, idx_ty)
+        setup_ops.append(c_bdim)
+        batch_body = Block(arg_types=[idx_ty, res_type])
+        bi, c_bi = batch_body.args
+        prefix = [bi]
+        i_init = c_bi
+
+    # Each loop body block takes (iv, iter_arg); create all three up front so the
+    # inner bodies can reference i and j.
+    i_body = Block(arg_types=[idx_ty, res_type])
+    j_body = Block(arg_types=[idx_ty, res_type])
+    k_body = Block(arg_types=[idx_ty, elem_ty])
+    i, c_i = i_body.args
+    j, c_ij = j_body.args
+    k, acc = k_body.args
+
+    # k loop: acc += A[i,k] * B[k,j] (A[b,i,k] * B[b,k,j] when batched)
+    a_val = tensor.ExtractOp(lhs, [*prefix, i, k], elem_ty)
+    b_val = tensor.ExtractOp(rhs, [*prefix, k, j], elem_ty)
+    prod = arith.MuliOp(a_val.result, b_val.result)
+    new_acc = arith.AddiOp(acc, prod.result)
+    k_body.add_ops([a_val, b_val, prod, new_acc, scf.YieldOp(new_acc.result)])
+
+    # j loop: C[i,j] = <k-loop result>, threading the tensor
+    zero_acc = arith.ConstantOp.from_int_and_width(0, elem_ty)
+    k_loop = scf.ForOp(c0.result, c_k.result, c1.result, [zero_acc.result], Region(k_body))
+    inserted = tensor.InsertOp(k_loop.results[0], c_ij, [*prefix, i, j])
+    j_body.add_ops([zero_acc, k_loop, inserted, scf.YieldOp(inserted.result)])
+
+    # i loop: yields the tensor produced by the j loop
+    j_loop = scf.ForOp(c0.result, c_n.result, c1.result, [c_i], Region(j_body))
+    i_body.add_ops([j_loop, scf.YieldOp(j_loop.results[0])])
+    i_loop = scf.ForOp(c0.result, c_m.result, c1.result, [i_init], Region(i_body))
+
+    if batched:
+        batch_body.add_ops([i_loop, scf.YieldOp(i_loop.results[0])])
+        batch_loop = scf.ForOp(
+            c0.result, c_bdim.result, c1.result, [zero_res.result], Region(batch_body)
+        )
+        return [*setup_ops, batch_loop], batch_loop.results[0]
+
+    return [*setup_ops, i_loop], i_loop.results[0]
+
+
+# -----------------------------------------------------------------------------
+#  Tensor elementwise lowering helper (add/sub/mul/relu_tensor share this)
+# -----------------------------------------------------------------------------
+def _build_tensor_elementwise_nest(operands, res_type: builtin.TensorType, compute):
+    """Builds an i/j loop nest (plus an outer batch loop for rank 3) that
+    writes `compute` of each element into a new tensor of `res_type`, and
+    returns (new_ops, result_value).
+
+    `operands` is [x] for a unary op or [lhs, rhs] for a binary one.
+    `compute(a, b_or_None)` returns (ops, result_value) for one element.
+    """
+    res_dims = [_as_int(d) for d in res_type.shape]
+    batched = len(res_dims) == 3
+    batch_dim, m, n = (res_dims if batched else (None, *res_dims))
+    elem_ty = res_type.element_type
+    idx_ty = builtin.IndexType()
+
+    total = 1
+    for d in res_dims:
+        total *= d
+
+    c0, c1, c_m, c_n = (
+        arith.ConstantOp.from_int_and_width(v, idx_ty) for v in (0, 1, m, n)
+    )
+    zero_res = arith.ConstantOp(
+        builtin.DenseIntOrFPElementsAttr.from_list(res_type, [0] * total)
+    )
+    setup_ops = [c0, c1, c_m, c_n, zero_res]
+
+    # The batch loop, when present, is the outermost level: it carries the
+    # full result tensor through iter_args exactly like the i loop does below,
+    # and its induction variable is prepended to every extract/insert index.
+    prefix = []
+    i_init = zero_res.result
+    batch_body = None
+    if batched:
+        c_bdim = arith.ConstantOp.from_int_and_width(batch_dim, idx_ty)
+        setup_ops.append(c_bdim)
+        batch_body = Block(arg_types=[idx_ty, res_type])
+        bi, c_bi = batch_body.args
+        prefix = [bi]
+        i_init = c_bi
+
+    # Both loop bodies created up front so the inner one can reference i/j.
+    i_body = Block(arg_types=[idx_ty, res_type])
+    j_body = Block(arg_types=[idx_ty, res_type])
+    i, c_i = i_body.args
+    j, c_ij = j_body.args
+
+    extract_ops = [tensor.ExtractOp(operands[0], [*prefix, i, j], elem_ty)]
+    b_val = None
+    if len(operands) == 2:
+        b_extract = tensor.ExtractOp(operands[1], [*prefix, i, j], elem_ty)
+        extract_ops.append(b_extract)
+        b_val = b_extract.result
+
+    compute_ops, result_val = compute(extract_ops[0].result, b_val)
+
+    inserted = tensor.InsertOp(result_val, c_ij, [*prefix, i, j])
+    j_body.add_ops([*extract_ops, *compute_ops, inserted, scf.YieldOp(inserted.result)])
+
+    j_loop = scf.ForOp(c0.result, c_n.result, c1.result, [c_i], Region(j_body))
+    i_body.add_ops([j_loop, scf.YieldOp(j_loop.results[0])])
+    i_loop = scf.ForOp(c0.result, c_m.result, c1.result, [i_init], Region(i_body))
+
+    if batched:
+        batch_body.add_ops([i_loop, scf.YieldOp(i_loop.results[0])])
+        batch_loop = scf.ForOp(
+            c0.result, c_bdim.result, c1.result, [zero_res.result], Region(batch_body)
+        )
+        return [*setup_ops, batch_loop], batch_loop.results[0]
+
+    return [*setup_ops, i_loop], i_loop.results[0]
+
 
 # -----------------------------------------------------------------------------
 #  Lowering pattern: hc -> arith
@@ -17,7 +227,9 @@ class LowerHCPattern(RewritePattern):
         # print("VISIT:", op.name)
 
         if op.name not in (
-            "hc.add", "hc.mul", "hc.sub", "hc.relu", "hc.pow", "hc.max", "hc.min"
+            "hc.add", "hc.mul", "hc.sub", "hc.relu", "hc.pow", "hc.max", "hc.min",
+            "hc.add_vec", "hc.sub_vec", "hc.mul_vec", "hc.mul_vec_vec", "hc.relu_vec",
+            "hc.matmul", "hc.add_tensor", "hc.sub_tensor", "hc.mul_tensor", "hc.relu_tensor",
         ):
             return
 
@@ -25,7 +237,7 @@ class LowerHCPattern(RewritePattern):
         if op.name == "hc.add":
             lhs, rhs = op.operands
             new_op = arith.AddiOp(lhs, rhs)
-            rewriter.replace_op(
+            rewriter.replace(
                 op,
                 new_ops=[new_op],
                 new_results=[new_op.result],
@@ -37,7 +249,7 @@ class LowerHCPattern(RewritePattern):
         if op.name == "hc.mul":
             lhs, rhs = op.operands
             new_op = arith.MuliOp(lhs, rhs)
-            rewriter.replace_op(
+            rewriter.replace(
                 op,
                 new_ops=[new_op],
                 new_results=[new_op.result],
@@ -49,7 +261,7 @@ class LowerHCPattern(RewritePattern):
         if op.name == "hc.sub":
             lhs, rhs = op.operands
             new_op = arith.SubiOp(lhs, rhs)
-            rewriter.replace_op(
+            rewriter.replace(
                 op,
                 new_ops=[new_op],
                 new_results=[new_op.result],
@@ -64,7 +276,7 @@ class LowerHCPattern(RewritePattern):
 
             if hasattr(arith, "MaxSIOp"):
                 maxop = arith.MaxSIOp(x, c0.result)
-                rewriter.replace_op(
+                rewriter.replace(
                     op,
                     new_ops=[c0, maxop],
                     new_results=[maxop.result],
@@ -108,7 +320,7 @@ class LowerHCPattern(RewritePattern):
             )
 
             # scf.ForOp returns the iter_args results
-            rewriter.replace_op(
+            rewriter.replace(
                 op,
                 new_ops=[c0, c1, exp_idx, init, loop],
                 new_results=[loop.results[0]],
@@ -135,7 +347,7 @@ class LowerHCPattern(RewritePattern):
                 Region(else_block),
             )
 
-            rewriter.replace_op(
+            rewriter.replace(
                 op,
                 new_ops=[cmp, if_op],
                 new_results=[if_op.results[0]],
@@ -161,12 +373,153 @@ class LowerHCPattern(RewritePattern):
                 Region(else_block),
             )
 
-            rewriter.replace_op(
+            rewriter.replace(
                 op,
                 new_ops=[cmp, if_op],
                 new_results=[if_op.results[0]],
                 safe_erase=True,
             )
+            return
+
+        # ==========================================================
+        #  Vector operations
+        #  arith.* ops operate element-wise on vectors when the
+        #  operand/result types match.
+        # ==========================================================
+
+        # ---------------- hc.add_vec ----------------
+        if op.name == "hc.add_vec":
+            lhs, rhs = op.operands
+            new_op = arith.AddiOp(lhs, rhs)
+            rewriter.replace(
+                op,
+                new_ops=[new_op],
+                new_results=[new_op.result],
+                safe_erase=True,
+            )
+            return
+
+        # ---------------- hc.sub_vec ----------------
+        if op.name == "hc.sub_vec":
+            lhs, rhs = op.operands
+            new_op = arith.SubiOp(lhs, rhs)
+            rewriter.replace(
+                op,
+                new_ops=[new_op],
+                new_results=[new_op.result],
+                safe_erase=True,
+            )
+            return
+
+        # ---------------- hc.mul_vec (scalar * vector -> vector) ----------------
+        if op.name == "hc.mul_vec":
+            scalar, vec = op.operands
+
+            # arith.muli needs matching types, so broadcast the (possibly runtime)
+            # scalar to vec's vector type.
+            bcast = vector.BroadcastOp(scalar, vec.type)
+            mul = arith.MuliOp(vec, bcast.vector)
+            rewriter.replace(
+                op,
+                new_ops=[bcast, mul],
+                new_results=[mul.result],
+                safe_erase=True,
+            )
+            return
+
+        # ---------------- hc.mul_vec_vec (vector * vector -> vector) ----------------
+        if op.name == "hc.mul_vec_vec":
+            lhs, rhs = op.operands
+            new_op = arith.MuliOp(lhs, rhs)
+            rewriter.replace(
+                op,
+                new_ops=[new_op],
+                new_results=[new_op.result],
+                safe_erase=True,
+            )
+            return
+
+        # ---------------- hc.relu_vec ----------------
+        if op.name == "hc.relu_vec":
+            x = op.operands[0]
+            c0 = _const_zero_like(x.type)  # dense-zero vector of x's type
+
+            if hasattr(arith, "MaxSIOp"):
+                maxop = arith.MaxSIOp(x, c0.result)
+                rewriter.replace(
+                    op,
+                    new_ops=[c0, maxop],
+                    new_results=[maxop.result],
+                    safe_erase=True,
+                )
+                return
+            else:
+                raise RuntimeError("Cannot lower hc.relu_vec: arith.MaxSIOp needed.")
+
+        # ==========================================================
+        #  Tensor operations
+        # ==========================================================
+
+        # ---------------- hc.matmul (MxK * KxN -> MxN) ----------------
+        if op.name == "hc.matmul":
+            lhs, rhs = op.operands
+            new_ops, result = _build_matmul_nest(lhs, rhs, op.results[0].type)
+            rewriter.replace(
+                op,
+                new_ops=new_ops,
+                new_results=[result],
+                safe_erase=True,
+            )
+            return
+
+        # ---------------- hc.add_tensor ----------------
+        if op.name == "hc.add_tensor":
+            lhs, rhs = op.operands
+
+            def compute(a, b):
+                add = arith.AddiOp(a, b)
+                return [add], add.result
+
+            new_ops, result = _build_tensor_elementwise_nest([lhs, rhs], op.results[0].type, compute)
+            rewriter.replace(op, new_ops=new_ops, new_results=[result], safe_erase=True)
+            return
+
+        # ---------------- hc.sub_tensor ----------------
+        if op.name == "hc.sub_tensor":
+            lhs, rhs = op.operands
+
+            def compute(a, b):
+                sub = arith.SubiOp(a, b)
+                return [sub], sub.result
+
+            new_ops, result = _build_tensor_elementwise_nest([lhs, rhs], op.results[0].type, compute)
+            rewriter.replace(op, new_ops=new_ops, new_results=[result], safe_erase=True)
+            return
+
+        # ---------------- hc.mul_tensor ----------------
+        if op.name == "hc.mul_tensor":
+            lhs, rhs = op.operands
+
+            def compute(a, b):
+                mul = arith.MuliOp(a, b)
+                return [mul], mul.result
+
+            new_ops, result = _build_tensor_elementwise_nest([lhs, rhs], op.results[0].type, compute)
+            rewriter.replace(op, new_ops=new_ops, new_results=[result], safe_erase=True)
+            return
+
+        # ---------------- hc.relu_tensor ----------------
+        if op.name == "hc.relu_tensor":
+            (x,) = op.operands
+
+            def compute(a, _b):
+                # Zero of the element type: tensor lowerings don't assume i32.
+                zero = arith.ConstantOp.from_int_and_width(0, a.type)
+                mx = arith.MaxSIOp(a, zero.result)
+                return [zero, mx], mx.result
+
+            new_ops, result = _build_tensor_elementwise_nest([x], op.results[0].type, compute)
+            rewriter.replace(op, new_ops=new_ops, new_results=[result], safe_erase=True)
             return
 
 
